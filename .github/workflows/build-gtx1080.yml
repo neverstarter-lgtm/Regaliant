@@ -1,6 +1,8 @@
 name: build-gtx1080
 on:
   workflow_dispatch:
+  push:
+    branches: [gtx1080-pascal]
 jobs:
   build:
     runs-on: windows-latest
