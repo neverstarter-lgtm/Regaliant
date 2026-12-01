@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
   push:
     branches: [gtx1080-pascal]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -27,3 +29,10 @@ jobs:
         with:
           name: regaliant-gtx1080-${{ github.sha }}
           path: out\*.exe
+      - name: Release (Download ueber Release-Asset)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "gtx1080-" + "${{ github.sha }}".Substring(0,7)
+          gh release create $tag out\regaliant.exe out\regaliant-launcher.exe --target ${{ github.sha }} --title $tag --notes "GTX-1080-Build von gtx1080-pascal (${{ github.sha }})" --prerelease
