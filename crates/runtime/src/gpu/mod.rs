@@ -32,7 +32,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 190] = [
+    static ALL: [Tunable; 191] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -223,6 +223,7 @@ pub mod tune {
         Tunable { name: "tick_lead", env: "DS_TICK_LEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
+        Tunable { name: "present_tear", env: "DS_PRESENT_TEAR", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1438,6 +1439,14 @@ pub mod tune {
     #[inline]
     pub fn arm_inline_max() -> u64 {
         get(189)
+    }
+
+    /// The window's swapchain presents without waiting for the display's
+    /// refresh (`DS_PRESENT_TEAR` 1: IMMEDIATE where offered, else FIFO):
+    /// frames slower than a refresh are shown at once instead of at the
+    /// next one, at the cost of tearing (GTX 1080 test, 2026-12-01).
+    pub fn present_tear() -> bool {
+        get(190) != 0
     }
 
     /// A stretch past a label wait whose check at its label (`Exec::past_current_for`) finds

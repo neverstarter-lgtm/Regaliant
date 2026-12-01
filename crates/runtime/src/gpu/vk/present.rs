@@ -455,6 +455,14 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             vk::FullScreenExclusiveEXT::DISALLOWED
         });
         let mut fse_win = vk::SurfaceFullScreenExclusiveWin32InfoEXT::default().hmonitor(exclusive.unwrap_or(0) as vk::HMONITOR);
+        // DS_PRESENT_TEAR=1: no wait for the display's refresh (tearing) where the driver offers it.
+        let present_mode = if crate::gpu::tune::present_tear()
+            && c.surface_i.get_physical_device_surface_present_modes(c.pdev, p.surface).unwrap_or_default().contains(&vk::PresentModeKHR::IMMEDIATE)
+        {
+            vk::PresentModeKHR::IMMEDIATE
+        } else {
+            vk::PresentModeKHR::FIFO
+        };
         let mut sci = vk::SwapchainCreateInfoKHR::default()
             .surface(p.surface)
             .min_image_count(count)
@@ -466,7 +474,7 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-            .present_mode(vk::PresentModeKHR::FIFO)
+            .present_mode(present_mode)
             .clipped(true)
             .old_swapchain(old);
         if c.fse.is_some() {
