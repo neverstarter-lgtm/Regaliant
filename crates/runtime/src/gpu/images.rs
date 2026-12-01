@@ -1535,7 +1535,7 @@ const PROMOTE_MAX: u64 = 128 << 20;
 /// the 32 MiB line left 0.82 GB of render targets in video memory, the mirror got 1.73 GB and 8-2
 /// drew wrong (19.2), 85 million placements without the mirror (-115433); nearly every render
 /// target then goes to system memory, read and written across the bus on such a card.
-const SMALL_CARD: u64 = 5632 << 20;
+const SMALL_CARD: u64 = 8704 << 20; // GTX 1080 (8 GB): grosse Bilder in den Systemspeicher (Claude, 2026-12-01)
 const BIG_IMAGE: u64 = 32 << 20;
 const TINY_CARD: u64 = 4608 << 20;
 const BIG_IMAGE_TINY: u64 = 8 << 20;

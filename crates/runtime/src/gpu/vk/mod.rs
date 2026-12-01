@@ -952,10 +952,15 @@ fn init_inner() -> Result<(), String> {
             .shader_storage_image_array_non_uniform_indexing(storage_nonuniform)
             .timeline_semaphore(true)
             .scalar_block_layout(true)
-            .shader_float16(true)
-            .storage_buffer8_bit_access(true)
-            .uniform_and_storage_buffer8_bit_access(true)
-            .shader_int8(true);
+            // Only enable optional arithmetic/storage features when the physical
+            // device reports support. This avoids vkCreateDevice failing on GPUs
+            // such as NVIDIA Pascal (e.g. GeForce GTX 1080).
+            .shader_float16(f12_supported.shader_float16 != 0)
+            .storage_buffer8_bit_access(f12_supported.storage_buffer8_bit_access != 0)
+            .uniform_and_storage_buffer8_bit_access(
+                f12_supported.uniform_and_storage_buffer8_bit_access != 0
+            )
+            .shader_int8(f12_supported.shader_int8 != 0);
         // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
         // library makes one at its start (the validation layer reported the feature missing,
         // 2026-11-11).
