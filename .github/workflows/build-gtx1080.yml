@@ -1,0 +1,38 @@
+name: build-gtx1080
+on:
+  workflow_dispatch:
+  push:
+    branches: [gtx1080-0.1.10]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (MSVC)
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - name: Build (wie scripts\package.ps1, ohne Upscaler/PGO)
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $flags = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$root=ds")
+          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+          cargo build --profile dist --locked --target x86_64-pc-windows-msvc -p dsport -p launcher
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory out | Out-Null
+          $bin = 'target\x86_64-pc-windows-msvc\dist'
+          Copy-Item "$bin\dsport.exe" out\regaliant.exe
+          Copy-Item "$bin\regaliant-launcher.exe" out\regaliant-launcher.exe
+          Get-FileHash out\*.exe | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regaliant-gtx1080-${{ github.sha }}
+          path: out\*.exe
+      - name: Release (Download ueber Release-Asset)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "gtx1080-" + "${{ github.sha }}".Substring(0,7)
+          gh release create $tag out\regaliant.exe out\regaliant-launcher.exe --target ${{ github.sha }} --title $tag --notes "GTX-1080-Build von gtx1080-0.1.10 (${{ github.sha }})" --prerelease
