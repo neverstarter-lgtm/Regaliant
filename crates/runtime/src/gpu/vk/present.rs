@@ -635,6 +635,11 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
         let present_mode = if want.is_some() {
             let modes = c.surface_i.get_physical_device_surface_present_modes(c.pdev, p.surface).unwrap_or_default();
             [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO)
+        } else if std::env::var("DS_PRESENT_MAILBOX").is_ok_and(|v| v == "1") {
+            // GTX 1080 test (Claude, 2026-12-03): MAILBOX where the display offers it (no tearing,
+            // a finished frame waits for no queued one), otherwise FIFO. Off by default.
+            let modes = c.surface_i.get_physical_device_surface_present_modes(c.pdev, p.surface).unwrap_or_default();
+            if modes.contains(&vk::PresentModeKHR::MAILBOX) { vk::PresentModeKHR::MAILBOX } else { vk::PresentModeKHR::FIFO }
         } else {
             vk::PresentModeKHR::FIFO
         };
