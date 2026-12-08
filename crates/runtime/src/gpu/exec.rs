@@ -3814,7 +3814,7 @@ pub fn async_line() -> String {
         v[2] as f64 / 1e9,
         v[3],
         ASYNC_JOBS.lock().len()
-    )
+    ) + &fast_line()
 }
 
 /// Whether the compute pipeline of a prepared shader exists or is being
@@ -3936,6 +3936,8 @@ pub(crate) fn compile_trace_on() -> bool {
 /// the map's lock; a pipeline another queue created meanwhile wins; one in
 /// flight on another thread is waited for; a dispatch's: its use noted).
 fn compute_pipe(p: &Prepared) -> Result<Pipe, String> {
+    // (A dispatch's own creation: fast under `DS_COMPUTE_FASTPIPE=1`, `FastAsk`.)
+    let _fast = FastAsk::enter();
     let r = compute_pipe_with(&p.tr, p.addr, &std::cell::Cell::new(false));
     if r.is_ok() {
         super::pipeuse::note(push_key(p.tr.key, push_fits_tr(&p.tr)));
@@ -4060,7 +4062,10 @@ fn compute_pipe_with(tr: &super::shaders::Translated, addr: u64, created: &std::
 fn compute_pipe_create(tr: &super::shaders::Translated, addr: u64, push_mode: bool, key: u64, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
     created.set(true);
     let t0 = std::time::Instant::now();
-    let pipe = compute_pipeline(&tr.out, push_mode, Some(key))?;
+    super::pcache::FAST_TEMP.with(|f| f.set(false));
+    let made = compute_pipeline(&tr.out, push_mode, Some(key));
+    let temp = super::pcache::FAST_TEMP.with(|f| f.replace(false));
+    let pipe = made?;
     super::compile::note_program(addr);
     super::precompile::note_compute_pipeline(addr, tr);
     PIPES_CREATED[0].fetch_add(1, Ordering::Relaxed);
@@ -4072,9 +4077,178 @@ fn compute_pipe_create(tr: &super::shaders::Translated, addr: u64, push_mode: bo
     super::hitch::note_since(super::hitch::Kind::Pipeline, t0, || format!("cs {addr:#x}"));
     let ms = t0.elapsed().as_millis();
     if ms >= 200 {
-        crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms", addr, tr.out.spirv.len());
+        crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms{}", addr, tr.out.spirv.len(), if temp { " (unoptimized, fastpipe)" } else { "" });
     }
-    Ok(keep_pipe(&PIPES, key, pipe))
+    let kept = keep_pipe(&PIPES, key, pipe);
+    if temp {
+        FAST_STATS[0].fetch_add(1, Ordering::Relaxed);
+        FAST_STATS[4].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if kept.pipeline == pipe.pipeline {
+            fast_queue(FastJob { out: tr.out.clone(), push_mode, key, addr, temp: pipe.pipeline });
+        }
+    }
+    Ok(kept)
+}
+
+/// Fast compute pipelines (`DS_COMPUTE_FASTPIPE=1`, off by default; after c5d60a0 of the Linux
+/// port, ported to 0.1.10 for the GTX 1080 fork 2026-12-08): a dispatch whose pipeline the store
+/// lacks gets one made without optimization at once (`pcache::FAST_ASK`), and the optimized one
+/// is made in the background (stored as usual) and swapped into `PIPES`; the temporary one goes
+/// to the grave as an evicted one does (`PIPE_GRAVE`, destroyed once no batch can name it).
+fn fast_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_COMPUTE_FASTPIPE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            crate::info!("compute fastpipe: on (DS_COMPUTE_FASTPIPE=1): a dispatch's missing compute pipeline made unoptimized at once, the optimized one in the background");
+        }
+        on
+    })
+}
+
+/// Sets `pcache::FAST_ASK` for this thread while it lives (under `fast_compute` only).
+struct FastAsk(bool);
+
+impl FastAsk {
+    fn enter() -> FastAsk {
+        let on = fast_compute();
+        if on {
+            super::pcache::FAST_ASK.with(|f| f.set(true));
+        }
+        FastAsk(on)
+    }
+}
+
+impl Drop for FastAsk {
+    fn drop(&mut self) {
+        if self.0 {
+            super::pcache::FAST_ASK.with(|f| f.set(false));
+        }
+    }
+}
+
+/// A temporary pipeline's background build: its translation's output, layout mode, key, program
+/// address and the temporary pipeline it replaces.
+struct FastJob {
+    out: rdna::translate::Output,
+    push_mode: bool,
+    key: u64,
+    addr: u64,
+    temp: vk::Pipeline,
+}
+
+static FAST_JOBS: Mutex<std::collections::VecDeque<FastJob>> = Mutex::new(std::collections::VecDeque::new());
+static FAST_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+static FAST_WORKERS: AtomicU64 = AtomicU64::new(0);
+/// [temporary pipelines made, optimized ones swapped in, optimized ones dropped (the temporary
+/// one was gone), background builds failed, ns making the temporary ones, ns of the background
+/// builds].
+static FAST_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn fast_queue(job: FastJob) {
+    FAST_JOBS.lock().push_back(job);
+    // (Two workers, below normal priority: the optimized builds wait behind the game's own work.)
+    while FAST_WORKERS.load(Ordering::Relaxed) < 2 {
+        let i = FAST_WORKERS.fetch_add(1, Ordering::Relaxed);
+        if i >= 2 {
+            break;
+        }
+        let name = format!("gpu-fastpipe{i}");
+        let _ = crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || fast_worker(name)));
+    }
+    FAST_CV.notify_one();
+}
+
+fn fast_worker(name: String) {
+    crate::log::set_thread_name(&name);
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    loop {
+        let job = {
+            let mut g = FAST_JOBS.lock();
+            loop {
+                if let Some(j) = g.pop_front() {
+                    break j;
+                }
+                FAST_CV.wait(&mut g);
+            }
+        };
+        // (A temporary pipeline evicted meanwhile: nothing to replace.)
+        if !PIPES.lock().as_ref().and_then(|m| m.get(&job.key)).is_some_and(|e| e.pipe.pipeline == job.temp) {
+            FAST_STATS[2].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let t = std::time::Instant::now();
+        // (This thread's `FAST_ASK` is unset: made optimized, through the store.)
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute_pipeline(&job.out, job.push_mode, Some(job.key)))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string()));
+        FAST_STATS[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        match r {
+            Ok(opt) => fast_swap(&job, opt, t.elapsed()),
+            Err(e) => {
+                if FAST_STATS[3].fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::warn!("compute fastpipe: the optimized pipeline of cs {:#x} failed ({e}); the unoptimized one stays", job.addr);
+                }
+            }
+        }
+    }
+}
+
+/// Puts the optimized pipeline in place of the temporary one when that is still kept, the
+/// temporary one to the grave; else destroys the optimized one (never handed out).
+fn fast_swap(job: &FastJob, opt: Pipe, took: std::time::Duration) {
+    let old = {
+        let mut g = PIPES.lock();
+        match g.as_mut().and_then(|m| m.get_mut(&job.key)) {
+            Some(e) if e.pipe.pipeline == job.temp => {
+                let old = e.pipe;
+                e.pipe = opt;
+                Some(old)
+            }
+            _ => None,
+        }
+    };
+    match old {
+        Some(old) => {
+            // (The recording threads' caches let go of the temporary one: `PIPE_TL`.)
+            PIPES_GEN.fetch_add(1, Ordering::AcqRel);
+            let mut g = PIPE_GRAVE.lock();
+            g.push(DeadPipe { pipe: old, at: std::time::Instant::now(), generation: None, seq: None });
+            PIPE_GRAVE_LEN.store(g.len() as u64, Ordering::Release);
+            drop(g);
+            let n = FAST_STATS[1].fetch_add(1, Ordering::Relaxed);
+            if n < 20 || took.as_millis() >= 1000 && n < 200 {
+                crate::info!("compute fastpipe: cs {:#x} optimized after {} ms in the background, swapped in", job.addr, took.as_millis());
+            }
+        }
+        None => {
+            FAST_STATS[2].fetch_add(1, Ordering::Relaxed);
+            unsafe {
+                let d = &ctx().device;
+                d.destroy_pipeline(opt.pipeline, None);
+                d.destroy_pipeline_layout(opt.layout, None);
+                d.destroy_descriptor_set_layout(opt.set_layout, None);
+            }
+        }
+    }
+}
+
+/// Status line part: fast compute pipelines (empty while off).
+fn fast_line() -> String {
+    if !fast_compute() {
+        return String::new();
+    }
+    let v: Vec<u64> = FAST_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    format!(
+        "    compute fastpipe: {} made unoptimized ({:.1} s), {} optimized swapped in, {} dropped, {} failed ({:.1} s in the background); {} queued now\n",
+        v[0],
+        v[4] as f64 / 1e9,
+        v[1],
+        v[2],
+        v[3],
+        v[5] as f64 / 1e9,
+        FAST_JOBS.lock().len()
+    )
 }
 
 /// Graphics pipeline cached under a state hash, if any.
@@ -4468,6 +4642,10 @@ fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: O
                 let mut ci = ci;
                 if via.fail_on_compile {
                     ci = ci.flags(ci.flags | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
+                }
+                // (`DS_COMPUTE_FASTPIPE=1`: the temporary pipeline, `pcache::FAST_TEMP`.)
+                if super::pcache::FAST_TEMP.with(|f| f.get()) {
+                    ci = ci.flags(ci.flags | vk::PipelineCreateFlags::DISABLE_OPTIMIZATION);
                 }
                 let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(ci.flags.as_raw() as u64 | super::vk::pbin::CAPTURE_DATA));
                 if via.capture {

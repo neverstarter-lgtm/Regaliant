@@ -625,6 +625,16 @@ pub struct Via<'a> {
 /// A creator's answer when `Via::fail_on_compile` found no pipeline in the driver's cache.
 pub const COMPILE_REQUIRED: &str = "compile required";
 
+thread_local! {
+    /// Fast compute pipelines (`DS_COMPUTE_FASTPIPE=1`, `exec::fast_compute`; after c5d60a0 of
+    /// the Linux port, GTX 1080 fork 2026-12-08): set while a dispatch has its compute pipeline
+    /// made. A pipeline the store lacks is then made at once without optimization and without
+    /// capturing its binaries (`FAST_TEMP` set, the creator adds DISABLE_OPTIMIZATION); the
+    /// optimized one is made in the background and swapped in.
+    pub static FAST_ASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static FAST_TEMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The cheaper live form (`DS_PIPE_CHEAP`, default on; FINDINGS.md 2026-12-01 "Issue #38's commit
 /// and the stutter after a preparation"): a stored pipeline is asked of the driver's own cache
 /// first, without its binaries and without a compile (0.78 MiB of the driver's host memory while
@@ -1259,6 +1269,15 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
                 }
             }
         }
+    }
+    // (A dispatch's pipeline under `DS_COMPUTE_FASTPIPE=1`: made at once without optimization,
+    // nothing stored; the background build makes and stores the optimized one, `FAST_ASK`.)
+    if kind == 'c' && FAST_ASK.with(|f| f.get()) {
+        FAST_TEMP.with(|f| f.set(true));
+        CREATING.fetch_add(1, Ordering::Relaxed);
+        let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None, fail_on_compile: false });
+        CREATING.fetch_sub(1, Ordering::Relaxed);
+        return r;
     }
     // (Made with CAPTURE_DATA, without a cache object (VUID 09617), its
     // binaries then captured from it: what the driver's internal cache holds,
